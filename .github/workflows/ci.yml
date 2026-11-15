@@ -1,0 +1,337 @@
+name: "opsolving-helm-pub"
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      VERSION_TAG:
+        description: Version tag to package, if not set latest timestamp tag will be used
+        required: true
+        type: string
+        default: '2025-01-01.01-01-01.aaaaaa'
+  push:
+    branches:
+      - main
+    tags:
+      - '20*'
+
+permissions:
+  contents: read
+
+env:
+  REGION: europe
+  GAR_LOCATION: europe-docker.pkg.dev/presemantic/public/charts
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chart:
+          - opsolving-app
+          - opsolving-app-connector
+    steps:
+      - name: "[Checkout] Validate"
+        uses: actions/checkout@v4
+      - name: "[Helm] Setup"
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.18.4
+      - name: "[Helm] Verify vendored dependencies"
+        run: helm dependency list "${{ matrix.chart }}"
+      - name: "[Helm] Enforce chart structure"
+        env:
+          CHART: ${{ matrix.chart }}
+        run: |
+          set -euo pipefail
+
+          if grep -Eq '^(home|sources|kubeVersion):' "${CHART}/Chart.yaml"; then
+            echo "Chart.yaml contains metadata omitted by the Opsolving chart convention."
+            exit 1
+          fi
+
+          grep -Fq 'repository: https://opsolving.github.io/charts/' "${CHART}/Chart.yaml"
+
+          if [ "${CHART}" = "opsolving-app-connector" ]; then
+            ruby -ryaml -e '
+              chart = YAML.safe_load(File.read(File.join(ENV.fetch("CHART"), "Chart.yaml")))
+              values = YAML.safe_load(File.read(File.join(ENV.fetch("CHART"), "values.yaml")), aliases: true) || {}
+              image_tag = values.dig("image", "tag")
+              abort("values.yaml image.tag is required") if image_tag.to_s.empty?
+              abort("Chart.yaml appVersion must equal values.yaml image.tag") unless chart.fetch("appVersion").to_s == image_tag.to_s
+            '
+          fi
+
+          if grep -REn '\{\{[^}]*[[:space:]](deepCopy|set|unset|mergeOverwrite)[[:space:](]' "${CHART}/templates"; then
+            echo "Owned templates must not mutate copied values."
+            exit 1
+          fi
+
+          if grep -REn '^kind: (PodDisruptionBudget|NetworkPolicy)$|extraDeploy|extra-list' "${CHART}/templates" "${CHART}/values.yaml"; then
+            echo "PDB, NetworkPolicy, and arbitrary extra renderers are not supported."
+            exit 1
+          fi
+
+          while IFS= read -r template; do
+            if [ "$(grep -c '^apiVersion:' "${template}" || true)" -gt 1 ]; then
+              echo "${template} contains more than one chart-owned resource."
+              exit 1
+            fi
+
+            if awk '
+              FNR == 1 { seen_api = 0 }
+              /^apiVersion:/ { seen_api = 1 }
+              !seen_api && /\{\{-? *\$[^:]*:=/ { print FILENAME ":" FNR ":" $0; found = 1 }
+              END { exit found ? 0 : 1 }
+            ' "${template}"; then
+              echo "Resource templates must not declare variables before apiVersion."
+              exit 1
+            fi
+          done < <(find "${CHART}/templates" -type f -name '*.yaml' -print)
+      - name: "[Helm] Verify values documentation"
+        env:
+          CHART: ${{ matrix.chart }}
+        run: |
+          ruby -ryaml -e '
+            def leaves(value, prefix = nil, output = [])
+              case value
+              when Hash
+                value.each { |key, child| leaves(child, [prefix, key].compact.join("."), output) }
+              when Array
+                output << prefix
+              else
+                output << prefix
+              end
+              output
+            end
+
+            values_path = File.join(ENV.fetch("CHART"), "values.yaml")
+            values = YAML.safe_load(File.read(values_path), aliases: true) || {}
+            params = File.read(values_path).scan(/^\s*## @param ([^ ]+)/).flatten
+            missing = leaves(values).compact.uniq - params
+            duplicates = params.group_by { |name| name }.select { |_name, entries| entries.length > 1 }.keys
+            abort("Undocumented values: #{missing.join(", ")}") unless missing.empty?
+            abort("Duplicate @param entries: #{duplicates.join(", ")}") unless duplicates.empty?
+          '
+      - name: "[Helm] Lint and render"
+        env:
+          CHART: ${{ matrix.chart }}
+        run: |
+          set -euo pipefail
+          if [ "${CHART}" = "opsolving-app" ]; then
+            helm lint "${CHART}" --values "${CHART}/ci-values.yaml"
+            helm template "${CHART}" "${CHART}" --namespace prod-opsolving-app --values "${CHART}/ci-values.yaml" > "/tmp/${CHART}.yaml"
+            helm template "${CHART}" "${CHART}" --namespace prod-opsolving-app --values "${CHART}/ci-values.yaml" --api-versions security.openshift.io/v1 > "/tmp/${CHART}-openshift.yaml"
+            helm template "${CHART}" "${CHART}" --namespace prod-opsolving-app --values "${CHART}/ci-values.yaml" \
+              --set api.autoscaling.enabled=true \
+              --set agent.autoscaling.enabled=true \
+              --set mcp-proxy.autoscaling.enabled=true \
+              --set vcs.autoscaling.enabled=true \
+              --set front.autoscaling.enabled=true \
+              --set pipelines.autoscaling.enabled=true \
+              --set sched.autoscaling.enabled=true \
+              --set apisix.autoscaling.enabled=true > "/tmp/${CHART}-autoscaling.yaml"
+          else
+            helm lint "${CHART}"
+            helm template "${CHART}" "${CHART}" --namespace prod-opsolving-app-connector > "/tmp/${CHART}.yaml"
+            helm template "${CHART}" "${CHART}" --namespace prod-opsolving-app-connector --api-versions security.openshift.io/v1 > "/tmp/${CHART}-openshift.yaml"
+          fi
+      - name: "[Helm] Verify rendered selectors and unsupported resources"
+        env:
+          CHART: ${{ matrix.chart }}
+        run: |
+          set -euo pipefail
+
+          if grep -Eq '^kind: (PodDisruptionBudget|NetworkPolicy|SecurityContextConstraints)$' "/tmp/${CHART}.yaml"; then
+            echo "A forbidden PDB, NetworkPolicy, or SecurityContextConstraints resource was rendered."
+            exit 1
+          fi
+
+          ruby -ryaml -e '
+            documents = YAML.load_stream(File.read("/tmp/#{ENV.fetch("CHART")}.yaml")).compact
+            documents.select { |document| %w[Deployment StatefulSet].include?(document["kind"]) }.each do |workload|
+              selector = workload.dig("spec", "selector", "matchLabels") || {}
+              labels = workload.dig("spec", "template", "metadata", "labels") || {}
+              missing = selector.reject { |key, value| labels[key] == value }
+              abort("#{workload["kind"]} #{workload.dig("metadata", "name")} selector does not match pod labels: #{missing}") unless missing.empty?
+
+              if workload["kind"] == "StatefulSet" && labels.key?("helm.sh/chart")
+                abort("StatefulSet #{workload.dig("metadata", "name")} pod template contains the chart-version label and would roll on every chart release")
+              end
+            end
+          '
+
+          ruby -ryaml -e '
+            fixed_id_keys = %w[runAsUser runAsGroup fsGroup]
+            workloads = YAML.load_stream(File.read("/tmp/#{ENV.fetch("CHART")}-openshift.yaml")).compact.select do |document|
+              %w[Deployment StatefulSet Job].include?(document["kind"])
+            end
+            workloads.each do |workload|
+              pod_spec = workload.dig("spec", "template", "spec") || {}
+              contexts = [pod_spec["securityContext"]] + pod_spec.fetch("containers", []).map { |container| container["securityContext"] }
+              fixed = contexts.compact.flat_map { |context| context.keys & fixed_id_keys }
+              abort("#{workload["kind"]}/#{workload.dig("metadata", "name")} retains fixed OpenShift security IDs: #{fixed.uniq.join(", ")}") unless fixed.empty?
+            end
+          '
+
+          if [ "${CHART}" = "opsolving-app" ]; then
+            ruby -ryaml -e '
+              documents = YAML.load_stream(File.read("/tmp/opsolving-app-autoscaling.yaml")).compact
+              deployments = documents.select { |document| document["kind"] == "Deployment" }.to_h { |document| [document.dig("metadata", "name"), document] }
+              hpas = documents.select { |document| document["kind"] == "HorizontalPodAutoscaler" }
+              abort("expected eight HorizontalPodAutoscalers, got #{hpas.length}") unless hpas.length == 8
+              hpas.each do |hpa|
+                target_name = hpa.dig("spec", "scaleTargetRef", "name")
+                deployment = deployments.fetch(target_name)
+                abort("autoscaled Deployment #{target_name} must omit spec.replicas") if deployment.fetch("spec").key?("replicas")
+                abort("invalid HPA range for #{target_name}") unless hpa.dig("spec", "minReplicas") == 1 && hpa.dig("spec", "maxReplicas") == 10
+              end
+            '
+          fi
+
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chart:
+          - opsolving-app
+          - opsolving-app-connector
+    steps:
+      - name: "[Checkout] Build"
+        uses: actions/checkout@v4
+        with:
+          path: build
+
+      - name: "[Versioner] Get version from latest tag"
+        working-directory: build
+        env:
+          MANUAL_VERSION_TAG: ${{ github.event.inputs.VERSION_TAG }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          base_version_regex='^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]{2}-[0-9]{2}-[0-9]{2}\.[0-9a-z]+$'
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [[ "${GITHUB_REF_NAME}" =~ ${base_version_regex} ]]; then
+            VERSION_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${MANUAL_VERSION_TAG}" ] && [[ "${MANUAL_VERSION_TAG}" =~ ${base_version_regex} ]]; then
+            VERSION_TAG="${MANUAL_VERSION_TAG}"
+          else
+            git fetch --tags
+            VERSION_TAG="$(git tag --sort=committerdate | grep -Ei "${base_version_regex}" | tail -1)"
+          fi
+
+          if [ -z "${VERSION_TAG}" ]; then
+            echo "Tag not found"
+            exit 1
+          fi
+
+          echo "VERSION_TAG=${VERSION_TAG}" >>"${GITHUB_ENV}"
+
+      - name: "[Versioner] Print fetch version"
+        run: |
+          echo "Version fetched: ${{ env.VERSION_TAG }}"
+
+      - name: "[Checkout] Checkout to Tag"
+        uses: actions/checkout@v4
+        with:
+          path: build
+          ref: ${{ env.VERSION_TAG }}
+
+      - name: "[Helm] Setup"
+        uses: azure/setup-helm@v4
+
+      - name: "[GOOGLE] Setup Credentials"
+        id: gcp-auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: "${{ secrets.GCP_SA_ARTIFACT_REGISTRY_KEY }}"
+          token_format: "access_token"
+
+      - name: "[GOOGLE] Set up Cloud SDK"
+        uses: "google-github-actions/setup-gcloud@v2"
+
+      - name: "[GOOGLE] Use gcloud CLI"
+        run: "gcloud info"
+
+      - name: "[Helm] Registry auth"
+        run: |
+          echo "${{ steps.gcp-auth.outputs.access_token }}" | helm registry login \
+            -u oauth2accesstoken \
+            --password-stdin \
+            "${{ env.REGION }}-docker.pkg.dev"
+
+      - name: "[Helm] Verify vendored dependencies"
+        run: |
+          helm dependency list "build/${{ matrix.chart }}"
+
+      - name: "[Helm] Lint"
+        run: |
+          if [ "${{ matrix.chart }}" = "opsolving-app" ]; then
+            helm lint "build/${{ matrix.chart }}" --values "build/${{ matrix.chart }}/ci-values.yaml"
+          else
+            helm lint "build/${{ matrix.chart }}"
+          fi
+
+      - name: "[Helm] Enforce readable templates"
+        run: |
+          set -euo pipefail
+          chart="build/${{ matrix.chart }}"
+          rendered="/tmp/${{ matrix.chart }}.yaml"
+
+          if grep -REn '\{\{[^}]*[[:space:]](deepCopy|set|unset|mergeOverwrite)[[:space:](]' "${chart}/templates"; then
+            echo "Owned templates must not mutate copied values."
+            exit 1
+          fi
+
+          if grep -REn '^kind: (PodDisruptionBudget|NetworkPolicy)$|extraDeploy|extra-list' "${chart}/templates" "${chart}/values.yaml"; then
+            echo "PDB, NetworkPolicy, and arbitrary extraDeploy renderers are not supported."
+            exit 1
+          fi
+
+          while IFS= read -r template; do
+            if awk '
+              FNR == 1 { seen_api = 0 }
+              /^apiVersion:/ { seen_api = 1 }
+              !seen_api && /\{\{-? *\$[^:]*:=/ { print FILENAME ":" FNR ":" $0; found = 1 }
+              END { exit found ? 0 : 1 }
+            ' "${template}"; then
+              echo "Resource templates must not declare variables before apiVersion."
+              exit 1
+            fi
+          done < <(find "${chart}/templates" -type f -name '*.yaml' -print)
+
+          if [ "${{ matrix.chart }}" = "opsolving-app" ]; then
+            if tar -tzf "${chart}/charts/apisix-2.16.0.tgz" | grep -Ei '/templates/.*(pdb|poddisruptionbudget|networkpolicy)'; then
+              echo "The committed APISIX archive must not contain PDB or NetworkPolicy templates."
+              exit 1
+            fi
+
+            helm template "${{ matrix.chart }}" "${chart}" --namespace prod-opsolving-app --values "${chart}/ci-values.yaml" > "${rendered}"
+            grep -q 'image: "registry-1.docker.io/library/postgres:18"' "${rendered}"
+            grep -q 'name: "opsolving-app-pgsql"' "${rendered}"
+            grep -q 'name: "opsolving-app-pgsql-tables"' "${rendered}"
+            ! grep -q 'name: "opsolving-app-pgsql-v18"' "${rendered}"
+            ! grep -q 'name: "opsolving-app-pgsql-tables-v18"' "${rendered}"
+            test "$(grep -c '^kind: StatefulSet$' "${rendered}")" -eq 2
+          else
+            helm template "${{ matrix.chart }}" "${chart}" --namespace prod-opsolving-app-connector > "${rendered}"
+          fi
+
+          if grep -Eq '^kind: (PodDisruptionBudget|NetworkPolicy)$' "${rendered}"; then
+            echo "A forbidden PDB or NetworkPolicy was rendered."
+            exit 1
+          fi
+
+      - name: "[Helm] Package"
+        run: |
+          mkdir -p dist
+          helm package "build/${{ matrix.chart }}" --destination dist
+
+      - name: "[Helm] Push"
+        run: |
+          helm push dist/${{ matrix.chart }}-*.tgz "oci://${GAR_LOCATION}"

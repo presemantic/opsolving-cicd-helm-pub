@@ -1,0 +1,9 @@
+dependencies:
+- name: common
+  repository: https://opsolving.github.io/charts/
+  version: 2.31.4
+- name: apisix
+  repository: https://charts.apiseven.com
+  version: 2.16.0
+digest: sha256:f7b4e753a87a364a81a4ede8d9ae68016065f629db5af86d1b35aec5dfda0384
+generated: "2026-08-09T14:00:41+02:00"
