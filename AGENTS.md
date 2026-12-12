@@ -35,7 +35,3 @@ The intentional production rebrand uses new `opsolving-*` releases, StatefulSets
 Run `helm lint` and `helm template` for both charts, render the App chart with [`ci-values.yaml`](./opsolving-app/ci-values.yaml), verify selectors against pod labels, and reject rendered PDB or NetworkPolicy objects. Render App with the OpenShift security API capability and reject fixed `runAsUser`, `runAsGroup`, or `fsGroup` values in workload security contexts. Verify exactly two chart-owned PostgreSQL StatefulSets, official `postgres:18`, stable client Services, StatefulSet names without a database-version suffix, and the APISIX standalone configuration. A production name migration may temporarily mount retained legacy PVC names through `primary.persistence.existingClaim`; do not rebind or recreate those data volumes merely to rename them.
 
 Do not run Helm install, upgrade, rollback, or cluster mutations unless the user explicitly authorizes deployment. Before publishing, inspect the diff and status, preserve the current branch, and use the repository's timestamp/hash release-tag convention.
-
-## RKE2 synchronization policy
-
-RKE2 configuration intentionally omits explicit `sync-wave` annotations. Preserve hook phases, resource identities, storage, credentials and health checks; no ordering within a phase is guaranteed. This supersedes historical wave-based ordering guidance.

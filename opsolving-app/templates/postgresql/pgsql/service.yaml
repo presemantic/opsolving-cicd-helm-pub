@@ -8,6 +8,7 @@ metadata:
   labels:
     {{- include "opsolving-app.pgsql.labels" . | nindent 4 }}
   annotations:
+    argocd.argoproj.io/sync-wave: "-20"
     {{- with .Values.commonAnnotations }}
     {{- include "common.tplvalues.render" (dict "value" . "context" $) | nindent 4 }}
     {{- end }}
